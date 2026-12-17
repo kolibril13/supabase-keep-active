@@ -3,20 +3,20 @@ name: Supabase keepalive
 # Pings the "flat expenses" Supabase project (fumnlubgimbcwkozgpel) so it
 # doesn't get auto-paused after 7 days of inactivity.
 #
-# Trigger fires every hour (168 slots/week), but each run only actually
-# pings Supabase with ~30% probability (~50 real pings/week on average), so
-# the real request lands at a different, unpredictable hour each time
-# instead of a handful of fixed slots. A hard floor forces a real ping if
-# 5 days have passed since the last one, so bad RNG luck can never let it
-# slide past the 7-day pause window.
+# The hourly cron is heavily throttled by GitHub: in practice only ~3 of the
+# 24 scheduled runs per day actually fire. An earlier version additionally
+# rolled a ~30% dice per run, which left only ~2-3 real pings per WEEK --
+# not enough for Supabase to consider the project active (it sent a
+# scheduled-to-be-paused warning on 2026-12-17 despite every ping returning
+# HTTP 200). So every run now pings, unconditionally.
 #
-# Each real ping commits an updated .github/last-ping state file, which
-# doubles as repo activity — keeping GitHub from auto-disabling this
-# scheduled workflow after 60 days of repo inactivity.
+# The state file is committed at most once per day, which doubles as repo
+# activity -- keeping GitHub from auto-disabling this scheduled workflow
+# after 60 days of repo inactivity.
 
 on:
   schedule:
-    - cron: "0 * * * *" # every hour, on the hour (actual runs are usually a few minutes late)
+    - cron: "0 * * * *" # every hour; GitHub drops most of these, ~3/day survive
   workflow_dispatch: {}
 
 permissions:
@@ -28,48 +28,32 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Decide whether this run should actually ping
-        id: decide
-        run: |
-          state_file=".github/last-ping"
-          now_ts=$(date +%s)
-          if [ -f "$state_file" ]; then
-            last_ts=$(date -d "$(cat "$state_file")" +%s)
-          else
-            last_ts=0
-          fi
-          days_since=$(( (now_ts - last_ts) / 86400 ))
-
-          # ~50 real pings per week out of 168 hourly slots: 50/168 ~= 0.2976
-          roll=$((RANDOM % 32768))
-          should_ping=false
-          if [ "$roll" -lt 9750 ] || [ "$days_since" -ge 5 ]; then
-            should_ping=true
-          fi
-
-          echo "days_since_last_ping=$days_since roll=$roll/32768 should_ping=$should_ping"
-          echo "should_ping=$should_ping" >> "$GITHUB_OUTPUT"
-
       - name: Ping Supabase project
-        if: steps.decide.outputs.should_ping == 'true'
         run: |
-          status=$(curl -sS -o /dev/null -w "%{http_code}" \
-            "https://fumnlubgimbcwkozgpel.supabase.co/rest/v1/expenses?select=id&limit=1" \
-            -H "apikey: ${SUPABASE_ANON_KEY}" \
-            -H "Authorization: Bearer ${SUPABASE_ANON_KEY}")
-          echo "Supabase responded with HTTP $status"
-          if [ "$status" -ge 400 ]; then
-            echo "::warning::Supabase ping returned HTTP $status"
-          fi
+          for path in "expenses?select=id&limit=1" "expenses?select=id&order=id.desc&limit=1"; do
+            status=$(curl -sS -o /dev/null -w "%{http_code}" \
+              "https://fumnlubgimbcwkozgpel.supabase.co/rest/v1/$path" \
+              -H "apikey: ${SUPABASE_ANON_KEY}" \
+              -H "Authorization: Bearer ${SUPABASE_ANON_KEY}")
+            echo "Supabase responded with HTTP $status for $path"
+            if [ "$status" -ge 400 ]; then
+              echo "::warning::Supabase ping returned HTTP $status for $path"
+            fi
+          done
         env:
           SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
 
-      - name: Record ping (also serves as repo-activity heartbeat)
-        if: steps.decide.outputs.should_ping == 'true'
+      - name: Record ping once a day (also serves as repo-activity heartbeat)
         run: |
-          date -u +"%Y-%m-%dT%H:%M:%SZ" > .github/last-ping
+          state_file=".github/last-ping"
+          today=$(date -u +%Y-%m-%d)
+          if [ -f "$state_file" ] && [ "$(cut -c1-10 "$state_file")" = "$today" ]; then
+            echo "State file already updated today, skipping commit."
+            exit 0
+          fi
+          date -u +"%Y-%m-%dT%H:%M:%SZ" > "$state_file"
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add .github/last-ping
+          git add "$state_file"
           git commit -m "chore: keepalive ping $(date -u +%Y-%m-%dT%H:%M:%SZ)"
           git push
